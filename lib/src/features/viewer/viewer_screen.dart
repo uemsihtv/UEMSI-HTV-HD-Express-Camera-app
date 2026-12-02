@@ -69,6 +69,7 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
   String? _recordingPath;
   DateTime? _recordingStartedAt;
   int? _recordingSessionId;
+  Future<void>? _recordingDone;
   Timer? _recordingUiTimer;
   Duration _recordingElapsed = Duration.zero;
   /// Ignore spurious [Player.stream.error] right after [Player.stop] / reconnect (avoids retry flicker).
@@ -613,11 +614,7 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
   Future<void> _startRecording() async {
     if (_isRecording) return;
     if (_prefs == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Cannot record yet — try again in a moment')),
-        );
-      }
+      _snack('Cannot record yet — try again in a moment');
       return;
     }
     if (!_showLiveVideo) return;
@@ -651,9 +648,7 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
         _recordingElapsed = Duration.zero;
         _status = 'Live';
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not create recording file: $e')),
-      );
+      _snack('Could not create recording file: $e');
       return;
     }
     if (!mounted) return;
@@ -690,6 +685,7 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
         },
       );
       _recordingSessionId = result.sessionId;
+      _recordingDone = result.done;
 
       final deadline = DateTime.now().add(const Duration(seconds: 8));
       while (DateTime.now().isBefore(deadline)) {
@@ -720,9 +716,7 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
         _lastPlayerError = 'Recording error: $e';
         _status = _lastPlayerError!;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Recording failed to start: $e')),
-      );
+      _snack('Recording failed to start: $e');
     }
   }
 
@@ -730,6 +724,8 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
     if (!_isRecording) return;
     final path = _recordingPath;
     final sessionId = _recordingSessionId;
+    final recordingDone = _recordingDone;
+    _recordingDone = null;
     _recordingUiTimer?.cancel();
     _recordingUiTimer = null;
     setState(() {
@@ -742,6 +738,15 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
     try {
       await FfmpegRecorder.stop(sessionId: sessionId);
     } catch (_) {}
+
+    // Wait for FFmpeg to actually exit so the last fragment / index is on disk
+    // before Photos reads the file (saving too early caused intermittent
+    // PHPhotosErrorDomain 3302).
+    if (saveToGallery && recordingDone != null) {
+      try {
+        await recordingDone.timeout(const Duration(seconds: 8));
+      } catch (_) {}
+    }
 
     // Give the recorder a moment to flush the file headers/index.
     if (path != null) {
@@ -763,16 +768,10 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
 
     final permOk = await GallerySaver.ensurePermissions();
     if (!permOk) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Allow Photos / Gallery access in Settings to save this recording. '
-              'The file remains in the app folder until then.',
-            ),
-          ),
-        );
-      }
+      _snack(
+        'Allow Photos / Gallery access in Settings to save this recording. '
+        'The file remains in the app folder until then.',
+      );
       if (mounted) _syncPlayerStatus();
       return;
     }
@@ -787,16 +786,28 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
         throw StateError('Recording file is empty');
       }
       final title = path.split('/').last;
-      await GallerySaver.saveVideoFile(file: f, title: title);
+
+      // Verify there is real video and remux to a standard MP4 (no re-encode).
+      final readyPath = await FfmpegRecorder.remuxForGallery(path);
+      if (readyPath == null) {
+        throw StateError(
+          'Recording was too short or incomplete. Record at least a few '
+          'seconds and try again.',
+        );
+      }
+      try {
+        await GallerySaver.saveVideoFile(file: File(readyPath), title: title);
+      } finally {
+        // The library keeps its own copy; drop the temporary remux.
+        try {
+          await File(readyPath).delete();
+        } catch (_) {}
+      }
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Saved recording to Photos / Gallery')),
-      );
+      _snack('Saved recording to Photos / Gallery');
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not save recording: $e')),
-      );
+      _snack('Could not save recording: $e');
     } finally {
       if (mounted) _syncPlayerStatus();
     }
@@ -1230,9 +1241,7 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
     final ok = await openSystemGallery();
     if (!mounted) return;
     if (!ok) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not open Photos / gallery')),
-      );
+      _snack('Could not open Photos / gallery');
     }
   }
 
@@ -1256,14 +1265,10 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
     final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
     if (!mounted) return;
     if (!ok) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            Platform.isIOS
-                ? 'Could not open device settings in Safari'
-                : 'Could not open device settings in the browser',
-          ),
-        ),
+      _snack(
+        Platform.isIOS
+            ? 'Could not open device settings in Safari'
+            : 'Could not open device settings in the browser',
       );
     }
   }
@@ -1289,27 +1294,17 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
         await response.drain<void>();
         if (!mounted) return;
         final ok = response.statusCode >= 200 && response.statusCode < 300;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              ok
-                  ? 'Meter counter reset to 0'
-                  : 'Reset failed (${response.statusCode})',
-            ),
-          ),
+        _snack(
+          ok
+              ? 'Meter counter reset to 0'
+              : 'Reset failed (${response.statusCode})',
         );
       } finally {
         client.close(force: true);
       }
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Could not reset meter counter. Stay on transmitter Wi‑Fi.',
-          ),
-        ),
-      );
+      _snack('Could not reset meter counter. Stay on transmitter Wi‑Fi.');
     } finally {
       _resettingMeter = false;
       if (mounted) setState(() {});
@@ -1402,9 +1397,7 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
 
     if (bytes == null || bytes.isEmpty) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Snapshot failed')),
-      );
+      _snack('Snapshot failed');
       return;
     }
 
@@ -1418,8 +1411,51 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
     final ts = DateTime.now().toIso8601String().replaceAll(':', '-');
     await GallerySaver.saveImageBytes(bytes: outBytes, title: 'UEMSI_$ts.png');
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Saved to Photos')),
+    _snack('Saved to Photos');
+  }
+
+  /// Floating message centered at the bottom of the screen. On the live view it
+  /// is lifted above the Photo / Record row so it never covers those buttons.
+  ///
+  /// Floating SnackBars are wrapped in a left/right [SafeArea]; on the Duo the
+  /// status capsule makes that inset one-sided, which would pull the message off
+  /// center. The margins below cancel that out so it is centered on the screen.
+  void _snack(String message) {
+    if (!mounted) return;
+    final mq = MediaQuery.of(context);
+    final screenW = mq.size.width;
+    final pl = mq.padding.left;
+    final pr = mq.padding.right;
+    final width = min(420.0, screenW - 2 * max(pl, pr) - 32);
+    final side = (screenW - width) / 2;
+    // Photo / Record row: 12 padding + ~48 button, plus a 12 gap above it.
+    final bottom = _showLiveVideo
+        ? mq.padding.bottom + 12 + 48 + 12
+        : mq.padding.bottom + 16;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message, textAlign: TextAlign.center),
+          behavior: SnackBarBehavior.floating,
+          margin: EdgeInsets.fromLTRB(
+            max(0, side - pl),
+            0,
+            max(0, side - pr),
+            bottom,
+          ),
+        ),
+      );
+  }
+
+  /// Safe-area padding mirrored left/right and top/bottom. Centered content then
+  /// lines up with the full-bleed background even when the Duo's status capsule
+  /// only reserves one side, while still staying clear of the reserved area.
+  EdgeInsets _symmetricSafePadding(BuildContext context) {
+    final p = MediaQuery.paddingOf(context);
+    return EdgeInsets.symmetric(
+      horizontal: max(p.left, p.right),
+      vertical: max(p.top, p.bottom),
     );
   }
 
@@ -1456,7 +1492,8 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
           fit: StackFit.expand,
           children: [
             const LandingBackground(assetPath: _landingAsset),
-            SafeArea(
+            Padding(
+              padding: _symmetricSafePadding(context),
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   return SingleChildScrollView(
@@ -1632,6 +1669,11 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
                   ),
           ),
 
+          // Back + REC timer: on the true screen center line (not inside the
+          // asymmetric Duo safe area) and just above the picture.
+          if (_player != null && vc != null)
+            Positioned.fill(child: _buildTopCenterBar()),
+
           // Overlay controls (only buttons + gear while viewing fullscreen video).
           if (_player != null && vc != null)
             Positioned.fill(
@@ -1640,19 +1682,6 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
                   padding: const EdgeInsets.all(12),
                   child: Stack(
                     children: [
-                      Align(
-                        alignment: Alignment.topLeft,
-                        child: Material(
-                          color: Colors.black.withValues(alpha: 0.35),
-                          shape: const CircleBorder(),
-                          child: IconButton(
-                            onPressed: _goBackFromLive,
-                            icon: const Icon(Icons.arrow_back),
-                            color: _neonGreen,
-                            tooltip: 'Back',
-                          ),
-                        ),
-                      ),
                       Align(
                         alignment: Alignment.topRight,
                         child: Column(
@@ -1668,31 +1697,6 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
                           ],
                         ),
                       ),
-                      if (_isRecording)
-                        Align(
-                          alignment: Alignment.topCenter,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.55),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                vertical: 8,
-                                horizontal: 12,
-                              ),
-                              child: Text(
-                                'REC ${_formatElapsed(_recordingElapsed)}',
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: _neonGreen,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 0.6,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
                       Align(
                         alignment: Alignment.bottomLeft,
                         child: FilledButton.icon(
@@ -1730,9 +1734,127 @@ class _ViewerScreenState extends State<ViewerScreen> with WidgetsBindingObserver
     );
   }
 
-  /// Stable [Video] widget (never rebuild/resize it from size streams — that
-  /// SIGBUS-crashed media_kit on iOS). Black strip covers the firmware blue OSD
-  /// along the bottom of the contained frame; [Positioned] stays under a nested
+  /// Back button + REC timer row.
+  ///
+  /// - Horizontally: the timer is centered on the full screen width. The
+  ///   regular overlay lives in a [SafeArea], which on the Duo has a large
+  ///   one-sided inset (status capsule) and would shift the center off.
+  /// - Vertically: sits directly above the contained picture when there is
+  ///   black space above it (portrait, Duo open), otherwise at the top edge.
+  /// - The back button is spaced to the left of the timer slot and does not move
+  ///   when recording starts or stops.
+  Widget _buildTopCenterBar() {
+    final player = _player;
+    final topInset = MediaQuery.paddingOf(context).top;
+    const barHeight = 48.0;
+
+    Widget bar(double top) {
+      return Padding(
+        padding: EdgeInsets.only(top: top),
+        child: Align(
+          alignment: Alignment.topCenter,
+          // Fixed height: an unbounded Row would stretch and center vertically.
+          child: SizedBox(
+            height: barHeight,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Material(
+                      color: Colors.black.withValues(alpha: 0.35),
+                      shape: const CircleBorder(),
+                      child: IconButton(
+                        onPressed: _goBackFromLive,
+                        icon: const Icon(Icons.arrow_back),
+                        color: _neonGreen,
+                        tooltip: 'Back',
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                // Fixed-width center slot: the timer is exactly centered and the
+                // back button can never shift it.
+                SizedBox(
+                  width: 132,
+                  child: _isRecording
+                      ? FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.55),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 8,
+                                horizontal: 12,
+                              ),
+                              child: Text(
+                                'REC ${_formatElapsed(_recordingElapsed)}',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: _neonGreen,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.6,
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      : null,
+                ),
+                const SizedBox(width: 16),
+                const Expanded(child: SizedBox.shrink()),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final minTop = topInset + 12;
+    if (player == null) return bar(minTop);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return StreamBuilder<int?>(
+          stream: player.stream.width,
+          initialData: player.state.width,
+          builder: (context, widthSnap) {
+            return StreamBuilder<int?>(
+              stream: player.stream.height,
+              initialData: player.state.height,
+              builder: (context, heightSnap) {
+                final vw = (widthSnap.data ?? 0).toDouble();
+                final vh = (heightSnap.data ?? 0).toDouble();
+                final src = (vw > 0 && vh > 0)
+                    ? Size(vw, vh)
+                    : const Size(16, 9);
+                final dest = applyBoxFit(
+                  BoxFit.contain,
+                  src,
+                  constraints.biggest,
+                ).destination;
+                final pictureTop = (constraints.maxHeight - dest.height) / 2;
+                // 8 px gap between the bar and the top edge of the picture.
+                return bar(max(minTop, pictureTop - barHeight - 8));
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// Live picture box. This transmitter draws its date/time/footage text in the
+  /// top-left of the frame and a blue bar along the bottom, so the picture is
+  /// never cropped on the sides (cover would clip the text). The whole frame is
+  /// shown (contain) on black in every orientation and a black strip covers the
+  /// firmware blue bar. The [Video] widget is never resized from size streams
+  /// (that SIGBUS-crashed media_kit on iOS); [Positioned] stays under a nested
   /// [Stack].
   Widget _buildCroppedLiveVideo(VideoController vc) {
     final player = _player;
@@ -1884,12 +2006,25 @@ class _SpinningPooSpinnerState extends State<_SpinningPooSpinner>
   }
 }
 
-class _DisconnectedPanel extends StatelessWidget {
-  const _DisconnectedPanel({
-    required this.onOpenWifi,
-  });
+class _DisconnectedPanel extends StatefulWidget {
+  const _DisconnectedPanel({required this.onOpenWifi});
 
   final VoidCallback onOpenWifi;
+
+  @override
+  State<_DisconnectedPanel> createState() => _DisconnectedPanelState();
+}
+
+class _DisconnectedPanelState extends State<_DisconnectedPanel> {
+  // Own controller so the scrollbar tracks this text only (not the page's
+  // primary scroll view) and sits in its own margin instead of over the text.
+  final ScrollController _textScroll = ScrollController();
+
+  @override
+  void dispose() {
+    _textScroll.dispose();
+    super.dispose();
+  }
 
   static const _wifiBody =
       'Connect to the UEMSI/HTV HD Express Camera System via the Wi‑Fi '
@@ -1926,23 +2061,38 @@ class _DisconnectedPanel extends StatelessWidget {
             const SizedBox(height: 8),
             SizedBox(
               height: textAreaHeight,
-              child: Scrollbar(
-                thumbVisibility: mq.height < 700,
-                child: SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(),
-                  child: Text(
-                    _wifiBody,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          height: 1.35,
-                        ),
-                    textAlign: TextAlign.center,
+              // Scrollbars inset themselves by MediaQuery padding (the Duo's
+              // large reserved side inset). Strip it so the thumb sits at this
+              // card's own right edge, not over the text.
+              child: MediaQuery.removePadding(
+                context: context,
+                removeLeft: true,
+                removeTop: true,
+                removeRight: true,
+                removeBottom: true,
+                child: Scrollbar(
+                  controller: _textScroll,
+                  thumbVisibility: mq.height < 700,
+                  child: SingleChildScrollView(
+                    controller: _textScroll,
+                    primary: false,
+                    physics: const BouncingScrollPhysics(),
+                    // Horizontal margin keeps the scrollbar clear of the text.
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Text(
+                      _wifiBody,
+                      style: Theme.of(
+                        context,
+                      ).textTheme.bodySmall?.copyWith(height: 1.35),
+                      textAlign: TextAlign.center,
+                    ),
                   ),
                 ),
               ),
             ),
             const SizedBox(height: 12),
             FilledButton.icon(
-              onPressed: onOpenWifi,
+              onPressed: widget.onOpenWifi,
               icon: const Icon(Icons.wifi, size: 20),
               label: Text(
                 Platform.isAndroid ? 'Open Wi‑Fi settings' : 'Open Settings',

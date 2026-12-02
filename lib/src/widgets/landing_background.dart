@@ -7,8 +7,10 @@ import 'package:flutter/material.dart';
 /// - Bottom: a blurred [BoxFit.cover] copy fills the whole display, including
 ///   behind the status bar, so no black bands show on the iPhone Duo's outer
 ///   (portrait) or inner (squarer) screens.
-/// - Top: the sharp artwork uses [BoxFit.contain] inside the safe area, so the
-///   title and the UEMSI/HTV logo are always fully visible.
+/// - Top: the sharp artwork uses [BoxFit.contain] over the **entire** display
+///   (not inset by safe area), so the title and the UEMSI/HTV logo are always
+///   fully visible and the picture reaches the screen edges. Buttons stay in
+///   their own [SafeArea] widgets.
 class LandingBackground extends StatelessWidget {
   const LandingBackground({
     super.key,
@@ -37,8 +39,6 @@ class LandingBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final pad = MediaQuery.paddingOf(context);
-
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -63,17 +63,13 @@ class LandingBackground extends StatelessWidget {
             ),
           ),
         ),
-        Padding(
-          padding: EdgeInsets.fromLTRB(pad.left, pad.top, pad.right, pad.bottom),
-          child: Image.asset(
-            assetPath,
-            fit: BoxFit.contain,
-            alignment: Alignment.center,
-            gaplessPlayback: true,
-            filterQuality: FilterQuality.high,
-            errorBuilder: (context, error, stackTrace) =>
-                const SizedBox.shrink(),
-          ),
+        Image.asset(
+          assetPath,
+          fit: BoxFit.contain,
+          alignment: Alignment.center,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.high,
+          errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
         ),
       ],
     );
